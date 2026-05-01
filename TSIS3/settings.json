@@ -1,0 +1,7 @@
+{
+  "width": 400,
+  "height": 600,
+  "player_speed": 6,
+  "enemy_speed": 5,
+  "coin_speed": 4
+}
