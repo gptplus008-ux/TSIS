@@ -1,111 +1,215 @@
 import pygame
 import random
-import sys
-from ui import draw_text
-from persistence import save_high_score
 
-class RacerGame:
-    def __init__(self, screen, settings, high_score):
-        self.screen = screen
-        self.settings = settings
-        self.high_score = high_score
+# Экран және жол параметрлері
+SCREEN_W  = 800
+SCREEN_H  = 600
+ROAD_X    = 150
+ROAD_W    = 500
+LANE_COUNT = 4
+LANE_W    = ROAD_W // LANE_COUNT
 
-        self.width = settings["width"]
-        self.height = settings["height"]
+ROAD_COLOR  = (60,  60,  60)
+LANE_COLOR  = (200, 200,  80)
+GRASS_COLOR = (40, 120,  40)
 
-        self.white = (255, 255, 255)
-        self.gray = (60, 60, 60)
-        self.red = (220, 0, 0)
-        self.blue = (0, 100, 255)
-        self.yellow = (255, 220, 0)
+CAR_W, CAR_H = 40, 70
+TRAFFIC_W, TRAFFIC_H = 40, 70
 
-        self.font = pygame.font.SysFont("Arial", 28)
-        self.clock = pygame.time.Clock()
+# Қиындық деңгейлері
+DIFFICULTY_PARAMS = {
+    "easy":   {"traffic_interval": 120, "obstacle_interval": 200, "base_speed": 4},
+    "normal": {"traffic_interval":  80, "obstacle_interval": 140, "base_speed": 6},
+    "hard":   {"traffic_interval":  50, "obstacle_interval":  90, "base_speed": 9},
+}
 
-        self.player = pygame.Rect(175, 500, 50, 80)
-        self.enemy = pygame.Rect(random.randint(60, 290), -100, 50, 80)
-        self.coin = pygame.Rect(random.randint(60, 310), -200, 30, 30)
+# Бонус уақыты
+POWERUP_TIMEOUT = 8000
+NITRO_DURATION  = 4000
 
-        self.player_speed = settings["player_speed"]
-        self.enemy_speed = settings["enemy_speed"]
-        self.coin_speed = settings["coin_speed"]
+# Бонус түстері
+POWERUP_COLORS = {
+    "nitro":  (255, 220,  50),
+    "shield": ( 80, 180, 255),
+    "repair": ( 80, 220, 100),
+}
 
-        self.score = 0
-        self.coins = 0
 
-    def draw_road(self):
-        self.screen.fill(self.gray)
+def lane_center_x(lane: int) -> int:
+    # Полосаның ортасын есептейді
+    return ROAD_X + lane * LANE_W + LANE_W // 2
 
-        pygame.draw.line(self.screen, self.white, (50, 0), (50, self.height), 5)
-        pygame.draw.line(self.screen, self.white, (350, 0), (350, self.height), 5)
 
-        for y in range(0, self.height, 80):
-            pygame.draw.rect(self.screen, self.white, (195, y, 10, 40))
+def random_lane_x(exclude_lane=None) -> tuple:
+    # Кездейсоқ полоса таңдайды
+    lanes = list(range(LANE_COUNT))
+    if exclude_lane is not None and len(lanes) > 1:
+        lanes = [l for l in lanes if l != exclude_lane]
+    lane = random.choice(lanes)
+    return lane, lane_center_x(lane)
 
-    def move_player(self):
-        keys = pygame.key.get_pressed()
 
-        if keys[pygame.K_LEFT] and self.player.left > 55:
-            self.player.x -= self.player_speed
+class Player:
+    # Ойыншы машинасы
+    SPEED_X = 5
 
-        if keys[pygame.K_RIGHT] and self.player.right < 345:
-            self.player.x += self.player_speed
+    def __init__(self, color):
+        self.color = tuple(color)
+        self.x = float(lane_center_x(LANE_COUNT // 2))
+        self.y = float(SCREEN_H - CAR_H - 20)
 
-    def move_objects(self):
-        self.enemy.y += self.enemy_speed
-        self.coin.y += self.coin_speed
+        self.shield = False
+        self.nitro = False
+        self.nitro_end = 0
 
-        if self.enemy.y > self.height:
-            self.enemy.y = -100
-            self.enemy.x = random.randint(60, 290)
-            self.score += 1
+    @property
+    def rect(self):
+        return pygame.Rect(int(self.x) - CAR_W // 2,
+                           int(self.y) - CAR_H // 2,
+                           CAR_W, CAR_H)
 
-            if self.score % 5 == 0:
-                self.enemy_speed += 1
+    def move(self, keys):
+        # Солға/оңға қозғалу
+        if keys[pygame.K_LEFT] or keys[pygame.K_a]:
+            self.x -= self.SPEED_X
+        if keys[pygame.K_RIGHT] or keys[pygame.K_d]:
+            self.x += self.SPEED_X
 
-        if self.coin.y > self.height:
-            self.coin.y = -200
-            self.coin.x = random.randint(60, 310)
+        # Жолдан шықпау
+        self.x = max(ROAD_X + CAR_W // 2,
+                     min(ROAD_X + ROAD_W - CAR_W // 2, self.x))
 
-    def check_collision(self):
-        if self.player.colliderect(self.enemy):
-            self.game_over()
+    def update_powerup(self, now):
+        # Нитро уақытын тексеру
+        if self.nitro and now > self.nitro_end:
+            self.nitro = False
 
-        if self.player.colliderect(self.coin):
-            self.coins += 1
-            self.coin.y = -200
-            self.coin.x = random.randint(60, 310)
+    def draw(self, surface):
+        r = self.rect
 
-    def draw_objects(self):
-        pygame.draw.rect(self.screen, self.blue, self.player)
-        pygame.draw.rect(self.screen, self.red, self.enemy)
-        pygame.draw.ellipse(self.screen, self.yellow, self.coin)
+        pygame.draw.rect(surface, self.color, r, border_radius=6)
 
-    def game_over(self):
-        if self.score > self.high_score:
-            save_high_score(self.score)
+        ws = pygame.Rect(r.x + 5, r.y + 8, r.w - 10, 16)
+        pygame.draw.rect(surface, (160, 220, 255), ws, border_radius=3)
 
-        text = self.font.render("GAME OVER", True, self.red)
-        self.screen.blit(text, (120, 270))
-        pygame.display.update()
-        pygame.time.delay(2000)
-        pygame.quit()
-        sys.exit()
+        for wx, wy in [
+            (r.x - 4, r.y + 6), (r.x + r.w - 8, r.y + 6),
+            (r.x - 4, r.y + r.h - 18), (r.x + r.w - 8, r.y + r.h - 18)
+        ]:
+            pygame.draw.rect(surface, (20, 20, 20),
+                             pygame.Rect(wx, wy, 12, 16), border_radius=3)
 
-    def run(self):
-        while True:
-            for event in pygame.event.get():
-                if event.type == pygame.QUIT:
-                    pygame.quit()
-                    sys.exit()
+        if self.shield:
+            pygame.draw.rect(surface, (80, 180, 255),
+                             r.inflate(8, 8), 3, border_radius=8)
 
-            self.move_player()
-            self.move_objects()
-            self.check_collision()
 
-            self.draw_road()
-            self.draw_objects()
-            draw_text(self.screen, self.font, self.score, self.coins, self.high_score)
+class TrafficCar:
+    # Қарсы машиналар
+    def __init__(self, speed):
+        self.lane = random.randint(0, LANE_COUNT - 1)
+        self.x = float(lane_center_x(self.lane))
+        self.y = float(-TRAFFIC_H)
+        self.speed = speed
+        self.color = random.choice([
+            (220,  60,  60), (220, 140,  40),
+            (180,  60, 180), (200, 200,  60),
+        ])
+        self.active = True
 
-            pygame.display.update()
-            self.clock.tick(60)
+    @property
+    def rect(self):
+        return pygame.Rect(int(self.x) - TRAFFIC_W // 2,
+                           int(self.y) - TRAFFIC_H // 2,
+                           TRAFFIC_W, TRAFFIC_H)
+
+    def update(self, road_speed):
+        # Төмен қозғалады
+        self.y += road_speed + self.speed
+        if self.y > SCREEN_H + TRAFFIC_H:
+            self.active = False
+
+    def draw(self, surface):
+        pygame.draw.rect(surface, self.color, self.rect, border_radius=5)
+
+
+class Obstacle:
+    # Кедергілер
+    SIZE = (50, 30)
+
+    def __init__(self, player_lane):
+        self.x = float(random_lane_x(exclude_lane=player_lane)[1])
+        self.y = float(-40)
+        self.active = True
+
+    @property
+    def rect(self):
+        w, h = self.SIZE
+        return pygame.Rect(int(self.x) - w // 2,
+                           int(self.y) - h // 2,
+                           w, h)
+
+    def update(self, road_speed):
+        self.y += road_speed
+        if self.y > SCREEN_H + 60:
+            self.active = False
+
+    def draw(self, surface):
+        pygame.draw.rect(surface, (255, 80, 80), self.rect, border_radius=4)
+
+
+class Coin:
+    # Монеталар
+    RADIUS = 12
+
+    def __init__(self):
+        self.x = float(random_lane_x()[1])
+        self.y = float(-20)
+        self.value = random.choice([1, 3, 5])
+        self.active = True
+
+    @property
+    def rect(self):
+        return pygame.Rect(int(self.x) - self.RADIUS,
+                           int(self.y) - self.RADIUS,
+                           self.RADIUS * 2,
+                           self.RADIUS * 2)
+
+    def update(self, road_speed):
+        self.y += road_speed
+        if self.y > SCREEN_H + 30:
+            self.active = False
+
+    def draw(self, surface):
+        pygame.draw.circle(surface, (255, 215, 0),
+                           (int(self.x), int(self.y)), self.RADIUS)
+
+
+class PowerUp:
+    # Бонус объектілері
+    SIZE = 30
+
+    def __init__(self):
+        self.kind = random.choice(["nitro", "shield", "repair"])
+        self.x = float(random_lane_x()[1])
+        self.y = float(-20)
+        self.active = True
+        self.spawned_at = pygame.time.get_ticks()
+
+    @property
+    def rect(self):
+        s = self.SIZE
+        return pygame.Rect(int(self.x) - s // 2,
+                           int(self.y) - s // 2,
+                           s, s)
+
+    def update(self, road_speed):
+        # Қозғалу және уақыт тексеру
+        self.y += road_speed
+        if (self.y > SCREEN_H + 40 or
+                pygame.time.get_ticks() - self.spawned_at > POWERUP_TIMEOUT):
+            self.active = False
+
+    def draw(self, surface):
+        color = POWERUP_COLORS[self.kind]
+        pygame.draw.rect(surface, color, self.rect, border_radius=6)

@@ -1,168 +1,190 @@
 import csv
 import json
+import sys
+from datetime import date, datetime
 from connect import get_connection
 
-def execute_sql_file(filename):
-    conn = get_connection()
-    cur = conn.cursor()
 
-    with open(filename, "r", encoding="utf-8") as f:
-        cur.execute(f.read())
+def _fmt_date(d):
+    # Датаны форматтау
+    return d.strftime("%Y-%m-%d") if d else "—"
 
-    conn.commit()
-    cur.close()
-    conn.close()
-    print(f"{filename} выполнен успешно")
 
-def import_csv(filename):
-    conn = get_connection()
-    cur = conn.cursor()
+def _fmt_contact(row, phones=None):
+    # Контактты шығару
+    print(f"\n  ID       : {row['id']}")
+    print(f"  Имя      : {row['name']}")
+    print(f"  Email    : {row.get('email') or '—'}")
+    print(f"  День рожд: {_fmt_date(row.get('birthday'))}")
+    print(f"  Группа   : {row.get('group_name') or '—'}")
+    if phones:
+        for p in phones:
+            print(f"  Телефон  : {p['phone']}  [{p['type']}]")
+    print(f"  Добавлен : {_fmt_date(row.get('created_at'))}")
 
-    with open(filename, "r", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
 
-        for row in reader:
-            name = row["name"].strip()
-            email = row["email"].strip()
-            birthday = row["birthday"].strip()
-            group_name = row["group"].strip()
-            phone = row["phone"].strip()
-            phone_type = row["type"].strip()
+def _get_phones(conn, contact_id):
+    # Телефондарды алу
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT phone, type FROM phones WHERE contact_id = %s ORDER BY id",
+            (contact_id,)
+        )
+        rows = cur.fetchall()
+    return [{"phone": r[0], "type": r[1]} for r in rows]
 
-            cur.execute("""
-                INSERT INTO contacts(name, email, birthday)
-                VALUES (%s, %s, %s)
-                ON CONFLICT (name) DO NOTHING
-            """, (name, email, birthday))
 
-            cur.execute("CALL add_phone(%s, %s, %s)", (name, phone, phone_type))
-            cur.execute("CALL move_to_group(%s, %s)", (name, group_name))
+def _row_to_dict(cur, row):
+    # Row → dict
+    cols = [d[0] for d in cur.description]
+    return dict(zip(cols, row))
 
-    conn.commit()
-    cur.close()
-    conn.close()
-    print("CSV импортирован успешно")
 
-def add_contact(name, email, birthday):
-    conn = get_connection()
-    cur = conn.cursor()
+def add_contact(conn):
+    # Контакт қосу
+    print("\n── Добавить контакт ──")
+    name = input("Имя: ").strip()
+    if not name:
+        print("Имя не может быть пустым.")
+        return
 
-    cur.execute("""
-        INSERT INTO contacts(name, email, birthday)
-        VALUES (%s, %s, %s)
-        ON CONFLICT (name) DO NOTHING
-    """, (name, email, birthday))
+    email    = input("Email: ").strip() or None
+    birthday = input("Дата: ").strip() or None
+    group    = input("Группа: ").strip() or None
 
-    conn.commit()
-    cur.close()
-    conn.close()
-    print("Контакт добавлен")
+    group_id = None
+    if group:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM groups WHERE name ILIKE %s", (group,))
+            row = cur.fetchone()
+            if row:
+                group_id = row[0]
+            else:
+                cur.execute("INSERT INTO groups (name) VALUES (%s) RETURNING id", (group,))
+                group_id = cur.fetchone()[0]
 
-def add_phone(name, phone, phone_type):
-    conn = get_connection()
-    cur = conn.cursor()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO contacts (name, email, birthday, group_id)
+                   VALUES (%s, %s, %s, %s) RETURNING id""",
+                (name, email, birthday, group_id)
+            )
+            contact_id = cur.fetchone()[0]
+        conn.commit()
+        print(f"Сақталды (id={contact_id}).")
+    except Exception as e:
+        conn.rollback()
+        print(f"Қате: {e}")
+        return
 
-    cur.execute("CALL add_phone(%s, %s, %s)", (name, phone, phone_type))
+    # Телефон қосу
+    while True:
+        phone = input("Номер: ").strip()
+        if not phone:
+            break
+        ptype = input("Тип: ").strip() or "mobile"
+        if ptype not in ("home", "work", "mobile"):
+            ptype = "mobile"
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO phones (contact_id, phone, type) VALUES (%s, %s, %s)",
+                    (contact_id, phone, ptype)
+                )
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            print(f"Телефон қате: {e}")
 
-    conn.commit()
-    cur.close()
-    conn.close()
-    print("Телефон добавлен")
 
-def search(query):
-    conn = get_connection()
-    cur = conn.cursor()
-
-    cur.execute("SELECT * FROM search_contacts(%s)", (query,))
-    rows = cur.fetchall()
-
-    if len(rows) == 0:
-        print("Ничего не найдено")
-    else:
+def search_contacts(conn):
+    # Іздеу
+    print("\n── Поиск ──")
+    query = input("Поиск: ").strip()
+    if not query:
+        return
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM search_contacts(%s)", (query,))
+        rows = cur.fetchall()
+        if not rows:
+            print("Табылмады.")
+            return
         for row in rows:
-            print(row)
+            d = _row_to_dict(cur, row)
+            phones = _get_phones(conn, d["id"])
+            _fmt_contact(d, phones)
 
-    cur.close()
-    conn.close()
 
-def export_json(filename):
-    conn = get_connection()
-    cur = conn.cursor()
+def export_json(conn):
+    # JSON экспорт
+    print("\n── Экспорт ──")
+    filename = input("Файл: ").strip() or "contacts.json"
 
-    cur.execute("""
-        SELECT c.name, c.email, c.birthday, g.name, p.phone, p.type
-        FROM contacts c
-        LEFT JOIN groups g ON c.group_id = g.id
-        LEFT JOIN phones p ON c.id = p.contact_id
-    """)
-
-    rows = cur.fetchall()
-
-    data = []
-    for r in rows:
-        data.append({
-            "name": r[0],
-            "email": r[1],
-            "birthday": str(r[2]),
-            "group": r[3],
-            "phone": r[4],
-            "type": r[5]
-        })
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM contacts")
+        contacts = [_row_to_dict(cur, row) for row in cur.fetchall()]
 
     with open(filename, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4)
+        json.dump(contacts, f, ensure_ascii=False, indent=2)
 
-    cur.close()
-    conn.close()
-    print("JSON экспортирован в output.json")
+    print("Экспорт дайын.")
+
+
+def import_json(conn):
+    # JSON импорт
+    print("\n── Импорт ──")
+    filename = input("Файл: ").strip()
+    try:
+        with open(filename, encoding="utf-8") as f:
+            contacts = json.load(f)
+    except:
+        print("Файл қате.")
+        return
+
+    for c in contacts:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO contacts (name, email) VALUES (%s,%s)",
+                    (c.get("name"), c.get("email"))
+                )
+            conn.commit()
+        except:
+            conn.rollback()
+
+    print("Импорт дайын.")
+
 
 def main():
+    # Негізгі функция
+    try:
+        conn = get_connection()
+    except Exception as e:
+        print(f"Қосылу қате: {e}")
+        sys.exit(1)
+
+    print("База қосылды.")
+
     while True:
-        print("\n1. Create tables")
-        print("2. Load procedures")
-        print("3. Import CSV")
-        print("4. Add contact")
-        print("5. Add phone")
-        print("6. Search")
-        print("7. Export JSON")
-        print("0. Exit")
+        print("1. Қосу  2. Іздеу  3. Экспорт  4. Импорт  0. Шығу")
+        choice = input("Таңдау: ").strip()
 
-        choice = input("Choose: ").strip()
-
-        if choice == "1":
-            execute_sql_file("schema.sql")
-
-        elif choice == "2":
-            execute_sql_file("procedures.sql")
-
-        elif choice == "3":
-            import_csv("contacts.csv")
-
-        elif choice == "4":
-            name = input("Name: ").strip()
-            email = input("Email: ").strip()
-            birthday = input("Birthday (YYYY-MM-DD): ").strip()
-            add_contact(name, email, birthday)
-
-        elif choice == "5":
-            name = input("Name: ").strip()
-            phone = input("Phone: ").strip()
-            ptype = input("Type (home/work/mobile): ").strip()
-            add_phone(name, phone, ptype)
-
-        elif choice == "6":
-            q = input("Search: ").strip()
-            search(q)
-
-        elif choice == "7":
-            export_json("output.json")
-
-        elif choice == "0":
-            print("Программа закрыта")
+        if choice == "0":
             break
-
+        elif choice == "1":
+            add_contact(conn)
+        elif choice == "2":
+            search_contacts(conn)
+        elif choice == "3":
+            export_json(conn)
+        elif choice == "4":
+            import_json(conn)
         else:
-            print("Неверный выбор")
+            print("Қате команда.")
+
+    conn.close()
+
 
 if __name__ == "__main__":
     main()

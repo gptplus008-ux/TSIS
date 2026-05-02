@@ -1,140 +1,196 @@
 import pygame
 import random
-import sys
-from db import save_user
+from config import *
 
-class SnakeGame:
-    def __init__(self, username, score, level, settings):
-        pygame.init()
 
-        self.username = username
-        self.score = score
-        self.level = level
+def rand_cell(exclude: set) -> tuple:
+    # Бос клетканы кездейсоқ таңдайды
+    while True:
+        c = (random.randint(0, GRID_COLS - 1), random.randint(0, GRID_ROWS - 1))
+        if c not in exclude:
+            return c
 
-        self.width = settings["width"]
-        self.height = settings["height"]
-        self.cell = settings["cell"]
-        self.start_speed = settings["start_speed"]
 
-        self.screen = pygame.display.set_mode((self.width, self.height))
-        pygame.display.set_caption("Snake Game")
+class Food:
+    # Тамақ объектісі
+    POINTS   = {"normal": 10, "bonus": 30, "poison": 0}
+    COLORS   = {
+        "normal": FOOD_NORMAL_COLOR,
+        "bonus":  FOOD_BONUS_COLOR,
+        "poison": FOOD_POISON_COLOR,
+    }
+    TIMEOUTS = {
+        "normal": None,
+        "bonus":  BONUS_FOOD_TIMEOUT,
+        "poison": POISON_FOOD_TIMEOUT,
+    }
 
-        self.clock = pygame.time.Clock()
-        self.font = pygame.font.SysFont("Arial", 24)
+    def __init__(self, ftype: str, pos: tuple):
+        self.type    = ftype
+        self.pos     = pos
+        self.spawned = pygame.time.get_ticks()
+        self.timeout = self.TIMEOUTS[ftype]
 
-        self.black = (0, 0, 0)
-        self.green = (0, 200, 0)
-        self.red = (220, 0, 0)
-        self.white = (255, 255, 255)
+    @property
+    def color(self):
+        return self.COLORS[self.type]
 
-        self.snake = [(100, 100), (80, 100), (60, 100)]
-        self.direction = "RIGHT"
-        self.next_direction = "RIGHT"
+    @property
+    def points(self):
+        return self.POINTS[self.type]
 
-        self.food = self.create_food()
+    def is_expired(self) -> bool:
+        # Уақыты біткенін тексереді
+        if self.timeout is None:
+            return False
+        return pygame.time.get_ticks() - self.spawned > self.timeout
 
-    def create_food(self):
-        x = random.randrange(0, self.width, self.cell)
-        y = random.randrange(0, self.height, self.cell)
-        return (x, y)
+    def draw(self, surface):
+        # Тамақты сызу
+        x = self.pos[0] * CELL_SIZE
+        y = self.pos[1] * CELL_SIZE
+        rect = pygame.Rect(x + 2, y + 2, CELL_SIZE - 4, CELL_SIZE - 4)
+        pygame.draw.rect(surface, self.color, rect, border_radius=4)
 
-    def handle_keys(self, event):
-        if event.key == pygame.K_UP and self.direction != "DOWN":
-            self.next_direction = "UP"
-        elif event.key == pygame.K_DOWN and self.direction != "UP":
-            self.next_direction = "DOWN"
-        elif event.key == pygame.K_LEFT and self.direction != "RIGHT":
-            self.next_direction = "LEFT"
-        elif event.key == pygame.K_RIGHT and self.direction != "LEFT":
-            self.next_direction = "RIGHT"
 
-    def move(self):
-        self.direction = self.next_direction
+class PowerUp:
+    # Бонус объектісі
+    COLORS = {
+        "speed":  PU_SPEED_COLOR,
+        "slow":   PU_SLOW_COLOR,
+        "shield": PU_SHIELD_COLOR,
+    }
 
-        head_x, head_y = self.snake[0]
+    def __init__(self, putype: str, pos: tuple):
+        self.type    = putype
+        self.pos     = pos
+        self.spawned = pygame.time.get_ticks()
 
-        if self.direction == "UP":
-            head_y -= self.cell
-        elif self.direction == "DOWN":
-            head_y += self.cell
-        elif self.direction == "LEFT":
-            head_x -= self.cell
-        elif self.direction == "RIGHT":
-            head_x += self.cell
+    @property
+    def color(self):
+        return self.COLORS[self.type]
 
-        new_head = (head_x, head_y)
-        self.snake.insert(0, new_head)
+    def is_expired(self) -> bool:
+        # Уақыты біткенін тексереді
+        return pygame.time.get_ticks() - self.spawned > POWERUP_FIELD_TIMEOUT
 
-        if new_head == self.food:
-            self.score += 1
+    def draw(self, surface, font):
+        # Бонусты сызу
+        x = self.pos[0] * CELL_SIZE
+        y = self.pos[1] * CELL_SIZE
+        rect = pygame.Rect(x + 1, y + 1, CELL_SIZE - 2, CELL_SIZE - 2)
+        pygame.draw.rect(surface, self.color, rect, border_radius=5)
+        pygame.draw.rect(surface, WHITE, rect, 1, border_radius=5)
 
-            if self.score % 5 == 0:
-                self.level += 1
 
-            self.food = self.create_food()
-        else:
-            self.snake.pop()
+class GameState:
+    # Ойынның негізгі логикасы
+    def __init__(self, settings, personal_best):
+        self.settings = settings
+        self.personal_best = personal_best
 
-    def check_game_over(self):
-        head = self.snake[0]
+        # Змейка
+        start = (GRID_COLS // 2, GRID_ROWS // 2)
+        self.body = [start, (start[0]-1, start[1]), (start[0]-2, start[1])]
+        self.direction = (1, 0)
+        self.next_dir  = (1, 0)
 
-        if head[0] < 0 or head[0] >= self.width:
-            return True
+        # Ұпай және деңгей
+        self.score = 0
+        self.level = 1
+        self.food_eaten = 0
+        self.speed = BASE_SPEED
 
-        if head[1] < 0 or head[1] >= self.height:
-            return True
+        # Кедергілер
+        self.obstacles = set()
 
-        if head in self.snake[1:]:
-            return True
+        # Бонус
+        self.powerup = None
+        self.pu_next_spawn = pygame.time.get_ticks() + random.randint(8000, 15000)
 
-        return False
+        # Тамақтар
+        self.foods = []
+        self.spawn_food("normal")
 
-    def draw(self):
-        self.screen.fill(self.black)
+        # Эффект
+        self.active_effect = None
+        self.effect_end = 0
+        self.shield_active = False
 
-        for part in self.snake:
-            pygame.draw.rect(
-                self.screen,
-                self.green,
-                (part[0], part[1], self.cell, self.cell)
-            )
+        # Ойын бітуі
+        self.over = False
 
-        pygame.draw.rect(
-            self.screen,
-            self.red,
-            (self.food[0], self.food[1], self.cell, self.cell)
-        )
+    def _occupied(self):
+        # Бос емес клеткалар
+        occ = set(self.body)
+        occ.update(self.obstacles)
+        for f in self.foods:
+            occ.add(f.pos)
+        if self.powerup:
+            occ.add(self.powerup.pos)
+        return occ
 
-        text = self.font.render(
-            f"User: {self.username}  Score: {self.score}  Level: {self.level}",
-            True,
-            self.white
-        )
-        self.screen.blit(text, (10, 10))
+    def spawn_food(self, ftype):
+        # Тамақ шығару
+        pos = rand_cell(self._occupied())
+        self.foods.append(Food(ftype, pos))
 
-        pygame.display.update()
+    def handle_key(self, key):
+        # Басқару
+        opposites = {(1,0):(-1,0), (-1,0):(1,0), (0,1):(0,-1), (0,-1):(0,1)}
+        dirs = {
+            pygame.K_UP:(0,-1), pygame.K_DOWN:(0,1),
+            pygame.K_LEFT:(-1,0), pygame.K_RIGHT:(1,0),
+            pygame.K_w:(0,-1), pygame.K_s:(0,1),
+            pygame.K_a:(-1,0), pygame.K_d:(1,0),
+        }
+        nd = dirs.get(key)
+        if nd and nd != opposites.get(self.direction):
+            self.next_dir = nd
 
-    def save_and_exit(self):
-        save_user(self.username, self.score, self.level)
-        pygame.quit()
-        sys.exit()
+    def update(self):
+        # Ойынды жаңарту
+        if self.over:
+            return
 
-    def run(self):
-        while True:
-            for event in pygame.event.get():
-                if event.type == pygame.QUIT:
-                    self.save_and_exit()
+        self.direction = self.next_dir
 
-                if event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_p:
-                        self.save_and_exit()
-                    else:
-                        self.handle_keys(event)
+        head = (self.body[0][0] + self.direction[0],
+                self.body[0][1] + self.direction[1])
 
-            self.move()
+        # Қабырғаға соғылу
+        if not (0 <= head[0] < GRID_COLS and 0 <= head[1] < GRID_ROWS):
+            self.over = True
+            return
 
-            if self.check_game_over():
-                self.save_and_exit()
+        # Өзіне соғылу
+        if head in self.body:
+            self.over = True
+            return
 
-            self.draw()
-            self.clock.tick(self.start_speed + self.level)
+        self.body.insert(0, head)
+
+        # Тамақ жеу
+        ate = False
+        for f in list(self.foods):
+            if head == f.pos:
+                self.score += f.points
+                self.foods.remove(f)
+                ate = True
+                self.spawn_food("normal")
+                break
+
+        if not ate:
+            self.body.pop()
+
+    def draw(self, surface):
+        # Экранға сызу
+        for seg in self.body:
+            r = pygame.Rect(seg[0]*CELL_SIZE, seg[1]*CELL_SIZE, CELL_SIZE, CELL_SIZE)
+            pygame.draw.rect(surface, GREEN, r)
+
+        for f in self.foods:
+            f.draw(surface)
+
+        if self.powerup:
+            self.powerup.draw(surface, None)
